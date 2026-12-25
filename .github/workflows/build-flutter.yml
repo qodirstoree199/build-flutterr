@@ -2,6 +2,16 @@ name: Build Flutter
 
 on:
   workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Job ID'
+        required: false
+      userId:
+        description: 'User ID'
+        required: false
+      payload:
+        description: 'Build payload'
+        required: false
 
 jobs:
   build:
