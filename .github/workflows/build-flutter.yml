@@ -35,7 +35,7 @@ jobs:
         run: |
           echo '${{ github.event.inputs.payload }}' > payload.json
           cat payload.json
-          URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('file_url') or d.get('url') or d.get('download_url') or '')")
+          URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('file_url') or d.get('url') or d.get('download_url') or d.get('zip_url') or '')")
           echo "URL: $URL"
           curl -L "$URL" -o project.zip
           unzip -o project.zip -d project
