@@ -10,7 +10,7 @@ on:
         description: 'User ID'
         required: true
       payload:
-        description: 'JSON payload berisi URL zip'
+        description: 'Payload JSON'
         required: true
 
 jobs:
@@ -31,13 +31,12 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Download dan Extract
+      - name: Download & Extract
         run: |
           echo '${{ github.event.inputs.payload }}' > payload.json
           cat payload.json
-          # Coba parsing URL dari payload (field bisa beda-beda)
-          URL=$(python3 -c "import json,sys; d=json.load(open('payload.json')); print(d.get('file_url') or d.get('url') or d.get('zip_url') or '')")
-          echo "Downloading: $URL"
+          URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('file_url') or d.get('url') or d.get('download_url') or '')")
+          echo "URL: $URL"
           curl -L "$URL" -o project.zip
           unzip -o project.zip -d project
 
