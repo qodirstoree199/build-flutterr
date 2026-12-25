@@ -5,13 +5,13 @@ on:
     inputs:
       jobId:
         description: 'Job ID'
-        required: false
+        required: true
       userId:
         description: 'User ID'
-        required: false
+        required: true
       payload:
-        description: 'Build payload'
-        required: false
+        description: 'JSON payload berisi URL zip'
+        required: true
 
 jobs:
   build:
@@ -31,5 +31,18 @@ jobs:
         with:
           channel: 'stable'
 
+      - name: Download dan Extract
+        run: |
+          echo '${{ github.event.inputs.payload }}' > payload.json
+          cat payload.json
+          # Coba parsing URL dari payload (field bisa beda-beda)
+          URL=$(python3 -c "import json,sys; d=json.load(open('payload.json')); print(d.get('file_url') or d.get('url') or d.get('zip_url') or '')")
+          echo "Downloading: $URL"
+          curl -L "$URL" -o project.zip
+          unzip -o project.zip -d project
+
       - name: Build APK
-        run: flutter build apk --release
+        working-directory: project
+        run: |
+          flutter pub get
+          flutter build apk --release
