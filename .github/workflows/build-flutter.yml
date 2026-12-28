@@ -39,7 +39,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.32.4'
+          flutter-version: '3.35.0'
           channel: 'stable'
           cache: true
 
@@ -186,9 +186,24 @@ jobs:
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
           echo "Project dir: $DIR"
 
-      - name: Get dependencies
+      - name: Fix dependency if needed
+        shell: bash
         working-directory: ${{ steps.findproj.outputs.dir }}
-        run: flutter pub get
+        run: |
+          set -euo pipefail
+          # Coba pub get normal dulu
+          if ! flutter pub get; then
+            echo "::warning::pub get gagal, mencoba menurunkan google_fonts ke versi kompatibel..."
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path('pubspec.yaml')
+          text = p.read_text()
+          text = re.sub(r'google_fonts:\s*\^?[0-9]+\.[0-9]+\.[0-9]+', 'google_fonts: ^6.3.2', text)
+          p.write_text(text)
+          PY
+            flutter pub get
+          fi
 
       - name: Build APK (Release)
         working-directory: ${{ steps.findproj.outputs.dir }}
