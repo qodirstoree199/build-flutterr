@@ -1,0 +1,187 @@
+name: Flutter Mobile Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Job ID dari bot'
+        required: true
+        type: string
+      userId:
+        description: 'User ID dari bot'
+        required: true
+        type: string
+      payload:
+        description: 'Payload dari bot'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.32.4'
+          channel: 'stable'
+          cache: true
+
+      - name: Download & Extract
+        shell: bash
+        env:
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PAYLOAD" > payload.json
+          python3 - <<'PY'
+          import json
+          with open('payload.json', encoding='utf-8') as f:
+              payload = json.load(f)
+          mode = payload.get('mode', 'zip')
+          if mode not in ('zip', 'url'):
+              raise SystemExit(f"Mode payload tidak didukung: {mode}")
+          PY
+          MODE=$(python3 -c "import json; print(json.load(open('payload.json')).get('mode', 'zip'))")
+          if [ "$MODE" = "url" ]; then
+            python3 - <<'PY'
+          import json
+          from urllib.parse import urlparse
+          with open('payload.json', encoding='utf-8') as f:
+              payload = json.load(f)
+          url = payload.get('url') or payload.get('file_url') or payload.get('download_url')
+          if not url:
+              raise SystemExit("URL tidak ditemukan pada payload")
+          parsed = urlparse(url)
+          if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+              raise SystemExit(f"URL tidak valid: {url}")
+          print(url)
+          PY
+            URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('url') or d.get('file_url') or d.get('download_url') or '')")
+            echo "$URL" > target-url.txt
+            APP_NAME=$(python3 -c "import json; print(json.load(open('payload.json')).get('appName') or 'Web App')")
+            mkdir -p project
+            flutter create --platforms=android --project-name web_app project/web_app
+            cat > project/web_app/lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+          void main() => runApp(const WebApp());
+          class WebApp extends StatelessWidget {
+            const WebApp({super.key});
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                debugShowCheckedModeBanner: false,
+                title: 'Web App',
+                theme: ThemeData(useMaterial3: true),
+                home: const WebViewPage(),
+              );
+            }
+          }
+          class WebViewPage extends StatefulWidget {
+            const WebViewPage({super.key});
+            @override
+            State<WebViewPage> createState() => _WebViewPageState();
+          }
+          class _WebViewPageState extends State<WebViewPage> {
+            late final WebViewController controller;
+            @override
+            void initState() {
+              super.initState();
+              controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setBackgroundColor(Colors.white)
+                ..loadRequest(Uri.parse(WidgetTarget.url));
+            }
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                body: SafeArea(
+                  child: WebViewWidget(controller: controller),
+                ),
+              );
+            }
+          }
+          class WidgetTarget {
+            static const String url = '__TARGET_URL__';
+          }
+          DART
+            python3 - "$APP_NAME" "$URL" <<'PY'
+          import sys
+          import html
+          from pathlib import Path
+          app_name = sys.argv[1].replace('"', '\\"').replace('\n', ' ').strip() or 'Web App'
+          url = sys.argv[2]
+          main_file = Path('project/web_app/lib/main.dart')
+          text = main_file.read_text()
+          text = text.replace("'Web App'", repr(app_name), 1)
+          text = text.replace('__TARGET_URL__', url.replace('\\', '\\\\').replace("'", "\\'"))
+          main_file.write_text(text)
+          manifest = Path('project/web_app/android/app/src/main/AndroidManifest.xml')
+          text = manifest.read_text()
+          text = text.replace('android:label="web_app"', f'android:label="{html.escape(app_name, quote=True)}"')
+          manifest.write_text(text)
+          PY
+            cd project/web_app
+            flutter pub add webview_flutter
+            cd ../..
+          else
+            URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('file_url') or d.get('url') or d.get('download_url') or d.get('zip_url') or '')")
+            if [ -z "$URL" ]; then
+              echo "::error::URL project ZIP tidak ditemukan pada payload"
+              exit 1
+            fi
+            echo "Downloading project archive"
+            curl --fail --location --retry 3 --retry-delay 2 "$URL" -o project.zip
+            if ! unzip -tq project.zip >/dev/null; then
+              echo "::error::File yang diunduh bukan ZIP yang valid"
+              head -c 200 project.zip | od -An -tx1
+              exit 1
+            fi
+            mkdir -p project
+            unzip -oq project.zip -d project
+          fi
+      - name: Find project root
+        id: findproj
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR=$(find project -name pubspec.yaml -type f -printf '%h\n' | sort | head -n1)
+          if [ -z "$DIR" ]; then
+            echo "::error::pubspec.yaml tidak ditemukan dalam zip"
+            exit 1
+          fi
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Project dir: $DIR"
+      - name: Get dependencies
+        working-directory: ${{ steps.findproj.outputs.dir }}
+        run: flutter pub get
+
+      - name: Build APK (Release)
+        working-directory: ${{ steps.findproj.outputs.dir }}
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-apk
+          path: |
+            ${{ steps.findproj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 30
+          if-no-files-found: ignore
