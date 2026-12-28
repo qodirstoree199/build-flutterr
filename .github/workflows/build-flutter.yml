@@ -50,6 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$PAYLOAD" > payload.json
+
           python3 - <<'PY'
           import json
           with open('payload.json', encoding='utf-8') as f:
@@ -57,27 +58,26 @@ jobs:
           mode = payload.get('mode', 'zip')
           if mode not in ('zip', 'url'):
               raise SystemExit(f"Mode payload tidak didukung: {mode}")
+          print(f"Mode: {mode}")
           PY
 
           MODE=$(python3 -c "import json; print(json.load(open('payload.json')).get('mode', 'zip'))")
 
           if [ "$MODE" = "url" ]; then
-            python3 - <<'PY'
-          import json
+            URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('url') or d.get('file_url') or d.get('download_url') or '')")
+            if [ -z "$URL" ]; then
+              echo "::error::URL tidak ditemukan pada payload"
+              exit 1
+            fi
+            python3 - "$URL" <<'PY'
+          import sys
           from urllib.parse import urlparse
-
-          with open('payload.json', encoding='utf-8') as f:
-              payload = json.load(f)
-          url = payload.get('url') or payload.get('file_url') or payload.get('download_url')
-          if not url:
-              raise SystemExit("URL tidak ditemukan pada payload")
+          url = sys.argv[1]
           parsed = urlparse(url)
           if parsed.scheme not in ('http', 'https') or not parsed.netloc:
               raise SystemExit(f"URL tidak valid: {url}")
           print(url)
           PY
-            URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('url') or d.get('file_url') or d.get('download_url') or '')")
-            echo "$URL" > target-url.txt
 
             APP_NAME=$(python3 -c "import json; print(json.load(open('payload.json')).get('appName') or 'Web App')")
             mkdir -p project
@@ -125,9 +125,7 @@ jobs:
             @override
             Widget build(BuildContext context) {
               return Scaffold(
-                body: SafeArea(
-                  child: WebViewWidget(controller: controller),
-                ),
+                body: SafeArea(child: WebViewWidget(controller: controller)),
               );
             }
           }
@@ -137,10 +135,8 @@ jobs:
           }
           DART
             python3 - "$APP_NAME" "$URL" <<'PY'
-          import sys
-          import html
+          import sys, html
           from pathlib import Path
-
           app_name = sys.argv[1].replace('"', '\\"').replace('\n', ' ').strip() or 'Web App'
           url = sys.argv[2]
           main_file = Path('project/web_app/lib/main.dart')
@@ -163,8 +159,11 @@ jobs:
               echo "::error::URL project ZIP tidak ditemukan pada payload"
               exit 1
             fi
-            echo "Downloading project archive"
-            curl --fail --location --retry 3 --retry-delay 2 "$URL" -o project.zip
+            echo "Downloading project archive from: $URL"
+            if ! curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 120 "$URL" -o project.zip; then
+              echo "::error::Gagal mengunduh ZIP. Cek apakah URL masih aktif dan bisa diakses publik."
+              exit 1
+            fi
             if ! unzip -tq project.zip >/dev/null; then
               echo "::error::File yang diunduh bukan ZIP yang valid"
               head -c 200 project.zip | od -An -tx1
@@ -199,7 +198,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-release-apk
-          path: |
-            ${{ steps.findproj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          path: ${{ steps.findproj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 30
           if-no-files-found: ignore
