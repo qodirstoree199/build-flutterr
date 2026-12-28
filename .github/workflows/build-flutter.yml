@@ -50,23 +50,22 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$PAYLOAD" > payload.json
-
           python3 - <<'PY'
           import json
           with open('payload.json', encoding='utf-8') as f:
               payload = json.load(f)
           mode = payload.get('mode', 'zip')
           if mode not in ('zip', 'url'):
-              raise SystemExit(f"Mode payload tidak didukung: {mode}")
+              raise SystemExit(f"Mode payload tidak valid: {mode}")
           print(f"Mode: {mode}")
           PY
 
-          MODE=$(python3 -c "import json; print(json.load(open('payload.json')).get('mode', 'zip'))")
+          MODE=$(python3 -c "import json; print(json.load(open('payload.json')).get('mode','zip'))")
 
           if [ "$MODE" = "url" ]; then
-            URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('url') or d.get('file_url') or d.get('download_url') or '')")
+            URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('url',''))")
             if [ -z "$URL" ]; then
-              echo "::error::URL tidak ditemukan pada payload"
+              echo "::error::URL tidak ditemukan di payload"
               exit 1
             fi
             python3 - "$URL" <<'PY'
@@ -74,14 +73,14 @@ jobs:
           from urllib.parse import urlparse
           url = sys.argv[1]
           parsed = urlparse(url)
-          if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+          if parsed.scheme not in ('http', 'https'):
               raise SystemExit(f"URL tidak valid: {url}")
           print(url)
           PY
 
-            APP_NAME=$(python3 -c "import json; print(json.load(open('payload.json')).get('appName') or 'Web App')")
+            APP_NAME=$(python3 -c "import json; print(json.load(open('payload.json')).get('app_name','WebApp'))")
             mkdir -p project
-            flutter create --platforms=android --project-name web_app project/web_app
+            flutter create --platforms=android --project-name "$APP_NAME" project/web_app
 
             cat > project/web_app/lib/main.dart <<'DART'
           import 'package:flutter/material.dart';
@@ -134,57 +133,45 @@ jobs:
             static const String url = '__TARGET_URL__';
           }
           DART
+
             python3 - "$APP_NAME" "$URL" <<'PY'
-          import sys, html
+          import sys
           from pathlib import Path
-          app_name = sys.argv[1].replace('"', '\\"').replace('\n', ' ').strip() or 'Web App'
+          app_name = sys.argv[1].replace('"', '\\"')
           url = sys.argv[2]
           main_file = Path('project/web_app/lib/main.dart')
           text = main_file.read_text()
-          text = text.replace("'Web App'", repr(app_name), 1)
-          text = text.replace('__TARGET_URL__', url.replace('\\', '\\\\').replace("'", "\\'"))
+          text = text.replace("'Web App'", repr(app_name))
+          text = text.replace('__TARGET_URL__', url)
           main_file.write_text(text)
-
-          manifest = Path('project/web_app/android/app/src/main/AndroidManifest.xml')
-          text = manifest.read_text()
-          text = text.replace('android:label="web_app"', f'android:label="{html.escape(app_name, quote=True)}"')
-          manifest.write_text(text)
           PY
-            cd project/web_app
-            flutter pub add webview_flutter
-            cd ../..
           else
-            URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('file_url') or d.get('url') or d.get('download_url') or d.get('zip_url') or '')")
-            if [ -z "$URL" ]; then
-              echo "::error::URL project ZIP tidak ditemukan pada payload"
-              exit 1
-            fi
-            echo "Downloading project archive from: $URL"
-            if ! curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 120 "$URL" -o project.zip; then
-              echo "::error::Gagal mengunduh ZIP. Cek apakah URL masih aktif dan bisa diakses publik."
-              exit 1
-            fi
-            if ! unzip -tq project.zip >/dev/null; then
-              echo "::error::File yang diunduh bukan ZIP yang valid"
-              head -c 200 project.zip | od -An -tx1
-              exit 1
-            fi
-            mkdir -p project
-            unzip -oq project.zip -d project
+            # mode zip: extract zip ke folder project
+            python3 - <<'PY'
+          import json, zipfile, os
+          with open('payload.json', encoding='utf-8') as f:
+              payload = json.load(f)
+          zip_path = payload.get('zip_path') or payload.get('file') or 'project.zip'
+          if not os.path.exists(zip_path):
+              raise SystemExit(f"Zip tidak ditemukan: {zip_path}")
+          os.makedirs('project', exist_ok=True)
+          with zipfile.ZipFile(zip_path) as z:
+              z.extractall('project')
+          print('Extracted zip:', zip_path)
+          PY
           fi
 
-      - name: Find project root
+      - name: Find Flutter Project
         id: findproj
         shell: bash
         run: |
           set -euo pipefail
-          DIR=$(find project -name pubspec.yaml -type f -printf '%h\n' | sort | head -n1)
+          DIR=$(find project -name pubspec.yaml -printf '%h\n' | head -n 1 || true)
           if [ -z "$DIR" ]; then
-            echo "::error::pubspec.yaml tidak ditemukan dalam zip"
+            echo "::error::Tidak menemukan pubspec.yaml"
             exit 1
           fi
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-          echo "Project dir: $DIR"
 
       - name: Fix dependency if needed
         shell: bash
@@ -193,13 +180,31 @@ jobs:
           set -euo pipefail
           # Coba pub get normal dulu
           if ! flutter pub get; then
-            echo "::warning::pub get gagal, mencoba menurunkan google_fonts ke versi kompatibel..."
+            echo "::warning::pub get gagal, mencoba fix dependency..."
             python3 - <<'PY'
           import re
           from pathlib import Path
           p = Path('pubspec.yaml')
           text = p.read_text()
-          text = re.sub(r'google_fonts:\s*\^?[0-9]+\.[0-9]+\.[0-9]+', 'google_fonts: ^6.3.2', text)
+
+          # Fix google_fonts versi berapapun
+          text = re.sub(r'google_fonts:\s*\^?[0-9][^\n]*', 'google_fonts: any', text)
+
+          # Fix app_links versi berapapun
+          text = re.sub(r'app_links:\s*\^?[0-9][^\n]*', 'app_links: 6.4.1', text)
+
+          # Tambahkan dependency_overrides kalau belum ada
+          if 'dependency_overrides:' not in text:
+              text += '\ndependency_overrides:\n  app_links: 6.4.1\n'
+          else:
+              # Jika sudah ada dependency_overrides, tambahkan app_links kalau belum
+              if 'app_links:' not in text.split('dependency_overrides:')[1]:
+                  text = text.replace(
+                      'dependency_overrides:',
+                      'dependency_overrides:\n  app_links: 6.4.1',
+                      1
+                  )
+
           p.write_text(text)
           PY
             flutter pub get
