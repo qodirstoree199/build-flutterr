@@ -68,16 +68,6 @@ jobs:
               echo "::error::URL tidak ditemukan di payload"
               exit 1
             fi
-            python3 - "$URL" <<'PY'
-          import sys
-          from urllib.parse import urlparse
-          url = sys.argv[1]
-          parsed = urlparse(url)
-          if parsed.scheme not in ('http', 'https'):
-              raise SystemExit(f"URL tidak valid: {url}")
-          print(url)
-          PY
-
             APP_NAME=$(python3 -c "import json; print(json.load(open('payload.json')).get('app_name','WebApp'))")
             mkdir -p project
             flutter create --platforms=android --project-name "$APP_NAME" project/web_app
