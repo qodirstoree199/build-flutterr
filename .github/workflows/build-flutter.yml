@@ -1,17 +1,20 @@
 name: Flutter Mobile Build
 
 on:
-  workflow_call:
-    inputs:
-      app_version:
-        description: Selected mobile release version (v-prefix allowed)
-        required: false
-        type: string
-    outputs:
-      has_app_release_aab:
-        description: "Whether a signed release AAB artifact was produced"
-        value: ${{ jobs.build-android.outputs.has_app_release_aab }}
   workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Job ID dari bot'
+        required: true
+        type: string
+      userId:
+        description: 'User ID dari bot'
+        required: true
+        type: string
+      payload:
+        description: 'Payload dari bot'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -21,220 +24,193 @@ jobs:
     name: Build Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Shared across all callers, not scoped to the tag or caller workflow.
-    concurrency:
-      group: android-build-number
-      cancel-in-progress: false
-      queue: max
-    outputs:
-      has_app_release_aab: ${{ steps.check_secrets.outputs.has_keystore }}
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Set up Java
-        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.32.4'
+          flutter-version: '3.35.0'
           channel: 'stable'
           cache: true
 
-      - name: Resolve app version
+      - name: Download & Extract
         shell: bash
         env:
-          APP_VERSION_INPUT: ${{ inputs.app_version }}
+          PAYLOAD: ${{ github.event.inputs.payload }}
         run: |
           set -euo pipefail
-          if [[ -n "$APP_VERSION_INPUT" ]]; then
-            version="${APP_VERSION_INPUT#v}"
-          elif [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="$(sed -n 's/^version: *//p' mobile/pubspec.yaml)"
-            version="${version%%+*}"
-          fi
-          printf '%s\n' "$version" > .sure-version
-          echo "SURE_BUILD_NAME=$version" >> "$GITHUB_ENV"
+          printf '%s' "$PAYLOAD" > payload.json
+          python3 - <<'PY'
+          import json
+          with open('payload.json', encoding='utf-8') as f:
+              payload = json.load(f)
+          mode = payload.get('mode', 'zip')
+          if mode not in ('zip', 'url'):
+              raise SystemExit(f"Mode payload tidak valid: {mode}")
+          print(f"Mode: {mode}")
+          PY
 
-      - name: Resolve Android build number
+          MODE=$(python3 -c "import json; print(json.load(open('payload.json')).get('mode','zip'))")
+
+          if [ "$MODE" = "url" ]; then
+            URL=$(python3 -c "import json; d=json.load(open('payload.json')); print(d.get('url',''))")
+            if [ -z "$URL" ]; then
+              echo "::error::URL tidak ditemukan di payload"
+              exit 1
+            fi
+            python3 - "$URL" <<'PY'
+          import sys
+          from urllib.parse import urlparse
+          url = sys.argv[1]
+          parsed = urlparse(url)
+          if parsed.scheme not in ('http', 'https'):
+              raise SystemExit(f"URL tidak valid: {url}")
+          print(url)
+          PY
+
+            APP_NAME=$(python3 -c "import json; print(json.load(open('payload.json')).get('app_name','WebApp'))")
+            mkdir -p project
+            flutter create --platforms=android --project-name "$APP_NAME" project/web_app
+
+            cat > project/web_app/lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          void main() => runApp(const WebApp());
+
+          class WebApp extends StatelessWidget {
+            const WebApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                debugShowCheckedModeBanner: false,
+                title: 'Web App',
+                theme: ThemeData(useMaterial3: true),
+                home: const WebViewPage(),
+              );
+            }
+          }
+
+          class WebViewPage extends StatefulWidget {
+            const WebViewPage({super.key});
+
+            @override
+            State<WebViewPage> createState() => _WebViewPageState();
+          }
+
+          class _WebViewPageState extends State<WebViewPage> {
+            late final WebViewController controller;
+
+            @override
+            void initState() {
+              super.initState();
+              controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setBackgroundColor(Colors.white)
+                ..loadRequest(Uri.parse(WidgetTarget.url));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                body: SafeArea(child: WebViewWidget(controller: controller)),
+              );
+            }
+          }
+
+          class WidgetTarget {
+            static const String url = '__TARGET_URL__';
+          }
+          DART
+
+            python3 - "$APP_NAME" "$URL" <<'PY'
+          import sys
+          from pathlib import Path
+          app_name = sys.argv[1].replace('"', '\\"')
+          url = sys.argv[2]
+          main_file = Path('project/web_app/lib/main.dart')
+          text = main_file.read_text()
+          text = text.replace("'Web App'", repr(app_name))
+          text = text.replace('__TARGET_URL__', url)
+          main_file.write_text(text)
+          PY
+          else
+            python3 - <<'PY'
+          import json, zipfile, os
+          with open('payload.json', encoding='utf-8') as f:
+              payload = json.load(f)
+          zip_path = payload.get('zip_path') or payload.get('file') or 'project.zip'
+          if not os.path.exists(zip_path):
+              raise SystemExit(f"Zip tidak ditemukan: {zip_path}")
+          os.makedirs('project', exist_ok=True)
+          with zipfile.ZipFile(zip_path) as z:
+              z.extractall('project')
+          print('Extracted zip:', zip_path)
+          PY
+          fi
+
+      - name: Find Flutter Project
+        id: findproj
         shell: bash
         run: |
           set -euo pipefail
-          # Seconds since 2020-01-01 UTC: newer than the legacy 20260402 code,
-          # with room below Google Play's limit until 2086. Allocate once per
-          # build attempt, not from the tag date or workflow-specific run number.
-          build_number=$(( $(date -u +%s) - 1577836800 ))
-          if (( build_number <= 20260402 || build_number > 2100000000 )); then
-            echo "::error::Android build number outside the supported range: $build_number"
+          DIR=$(find project -name pubspec.yaml -printf '%h\n' | head -n 1 || true)
+          if [ -z "$DIR" ]; then
+            echo "::error::Tidak menemukan pubspec.yaml"
             exit 1
           fi
-          echo "SURE_BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
-          echo "Android version code: $build_number"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Get dependencies
-        working-directory: mobile
-        run: flutter pub get
-
-      - name: Copy Sure icons from public/
-        run: cp public/android-chrome-512x512.png mobile/assets/icon/app_icon.png
-
-      - name: Generate app icons
-        working-directory: mobile
-        run: flutter pub run flutter_launcher_icons
-
-      - name: Analyze code
-        working-directory: mobile
-        run: flutter analyze --no-fatal-infos
-
-      - name: Run tests
-        working-directory: mobile
-        run: flutter test
-
-      - name: Check if keystore secrets exist
-        id: check_secrets
-        run: |
-          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
-            echo "has_keystore=true" >> $GITHUB_OUTPUT
-            echo "✓ Keystore secrets found, will build signed APK"
-          else
-            echo "has_keystore=false" >> $GITHUB_OUTPUT
-            echo "⚠ No keystore secrets, will build unsigned debug APK"
-          fi
-
-      - name: Decode and setup keystore
-        if: steps.check_secrets.outputs.has_keystore == 'true'
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-        run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > mobile/android/app/upload-keystore.jks
-          echo "storePassword=$KEY_STORE_PASSWORD" > mobile/android/key.properties
-          echo "keyPassword=$KEY_PASSWORD" >> mobile/android/key.properties
-          echo "keyAlias=$KEY_ALIAS" >> mobile/android/key.properties
-          echo "storeFile=upload-keystore.jks" >> mobile/android/key.properties
-          echo "✓ Keystore configured successfully"
-
-      - name: Build APK (Release)
-        working-directory: mobile
-        run: |
-          if [ "${{ steps.check_secrets.outputs.has_keystore }}" == "true" ]; then
-            echo "Building signed release APK..."
-            flutter build apk --release --build-name="$SURE_BUILD_NAME" --build-number="$SURE_BUILD_NUMBER"
-          else
-            echo "Building debug-signed APK..."
-            flutter build apk --debug --build-name="$SURE_BUILD_NAME" --build-number="$SURE_BUILD_NUMBER"
-          fi
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: app-release-apk
-          path: |
-            mobile/build/app/outputs/flutter-apk/app-release.apk
-            mobile/build/app/outputs/flutter-apk/app-debug.apk
-          retention-days: 30
-          if-no-files-found: ignore
-
-      - name: Build App Bundle (Release)
-        if: steps.check_secrets.outputs.has_keystore == 'true'
-        working-directory: mobile
-        run: flutter build appbundle --release --build-name="$SURE_BUILD_NAME" --build-number="$SURE_BUILD_NUMBER"
-
-      - name: Upload AAB artifact
-        if: steps.check_secrets.outputs.has_keystore == 'true'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: app-release-aab
-          path: mobile/build/app/outputs/bundle/release/app-release.aab
-          retention-days: 30
-
-  build-ios:
-    name: Build iOS IPA
-    runs-on: macos-latest
-    timeout-minutes: 45
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
-        with:
-          flutter-version: '3.32.4'
-          channel: 'stable'
-          cache: true
-
-      - name: Resolve app version
+      - name: Fix dependency if needed
         shell: bash
-        env:
-          APP_VERSION_INPUT: ${{ inputs.app_version }}
+        working-directory: ${{ steps.findproj.outputs.dir }}
         run: |
           set -euo pipefail
-          if [[ -n "$APP_VERSION_INPUT" ]]; then
-            version="${APP_VERSION_INPUT#v}"
-          elif [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="$(sed -n 's/^version: *//p' mobile/pubspec.yaml)"
-            version="${version%%+*}"
+          if ! flutter pub get; then
+            echo "::warning::pub get gagal, mencoba fix dependency..."
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path('pubspec.yaml')
+          text = p.read_text()
+
+          text = re.sub(r'google_fonts:\s*\^?[0-9][^\n]*', 'google_fonts: any', text)
+          text = re.sub(r'app_links:\s*\^?[0-9][^\n]*', 'app_links: 6.4.1', text)
+
+          if 'dependency_overrides:' not in text:
+              text += '\ndependency_overrides:\n  app_links: 6.4.1\n'
+          else:
+              if 'app_links:' not in text.split('dependency_overrides:')[1]:
+                  text = text.replace(
+                      'dependency_overrides:',
+                      'dependency_overrides:\n  app_links: 6.4.1',
+                      1
+                  )
+
+          p.write_text(text)
+          PY
+            flutter pub get
           fi
-          printf '%s\n' "$version" > .sure-version
-          echo "SURE_BUILD_NAME=${version%%-*}" >> "$GITHUB_ENV"
 
-      - name: Get dependencies
-        working-directory: mobile
-        run: flutter pub get
+      - name: Build APK (Release)
+        working-directory: ${{ steps.findproj.outputs.dir }}
+        run: flutter build apk --release
 
-      - name: Copy Sure icons from public/
-        run: cp public/android-chrome-512x512.png mobile/assets/icon/app_icon.png
-
-      - name: Generate app icons
-        working-directory: mobile
-        run: flutter pub run flutter_launcher_icons
-
-      - name: Install CocoaPods dependencies
-        working-directory: mobile/ios
-        run: pod install
-
-      - name: Analyze code
-        working-directory: mobile
-        run: flutter analyze --no-fatal-infos
-
-      - name: Run tests
-        working-directory: mobile
-        run: flutter test
-
-      - name: Build iOS (No Code Signing)
-        working-directory: mobile
-        # Unsigned validation artifact, not a store upload; do not inherit the +0 placeholder.
-        run: flutter build ios --release --no-codesign --build-name="$SURE_BUILD_NAME" --build-number=1
-
-      - name: Create IPA archive info
-        working-directory: mobile
-        run: |
-          echo "iOS build completed successfully" > build/ios-build-info.txt
-          echo "Build date: $(date)" >> build/ios-build-info.txt
-          echo "Note: This build is not code-signed and cannot be installed on physical devices" >> build/ios-build-info.txt
-          echo "For distribution, you need to configure code signing with Apple certificates" >> build/ios-build-info.txt
-
-      - name: Upload iOS build artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: ios-build-unsigned
-          path: |
-            mobile/build/ios/iphoneos/Runner.app
-            mobile/build/ios-build-info.txt
+          name: app-release-apk
+          path: ${{ steps.findproj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 30
+          if-no-files-found: ignore
